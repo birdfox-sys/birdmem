@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""birdmem - a diary that fits in one file, and can find what it wrote.
+
+Notes are markdown. Search is SQLite FTS5, rebuilt on every write, so there
+is nothing to keep running and nothing to upload.
+
+    birdmem add [--project NAME] [--tags a,b] TEXT...
+    birdmem today
+    birdmem project NAME
+    birdmem search QUERY...
+    birdmem index
+"""
+import datetime
+import os
+import sqlite3
+import sys
+
+ROOT = os.environ.get("BIRDMEM_HOME") or os.path.expanduser("~/birdmem")
+JOURNAL = os.path.join(ROOT, "journal")
+PROJECTS = os.path.join(ROOT, "projects")
+INDEX = os.path.join(ROOT, ".index.db")
+
+USAGE = """usage:
+  birdmem add [--project NAME] [--tags a,b] TEXT...   append to today's journal
+  birdmem today                                        show today's journal
+  birdmem project NAME                                 create projects/NAME.md if missing
+  birdmem search QUERY...                              ranked full-text search
+  birdmem index                                        rebuild the search index
+
+the diary lives in $BIRDMEM_HOME (default: ~/birdmem). it stays on this machine.
+"""
+
+PROJECT_TEMPLATE = """# {name}
+
+- What it is:
+- Where it lives:
+- How to run it:
+- Status:
+- Gotchas:
+"""
+
+
+def now():
+    return datetime.datetime.now()
+
+
+def all_notes():
+    for base, _, files in os.walk(ROOT):
+        if os.path.basename(base) == ".git":
+            continue
+        for f in files:
+            if f.endswith(".md"):
+                yield os.path.join(base, f)
+
+
+def reindex():
+    if os.path.exists(INDEX):
+        os.remove(INDEX)
+    db = sqlite3.connect(INDEX)
+    db.execute(
+        "CREATE VIRTUAL TABLE notes USING fts5(path UNINDEXED, body, tokenize='porter unicode61')"
+    )
+    count = 0
+    for path in all_notes():
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            db.execute(
+                "INSERT INTO notes(path, body) VALUES (?, ?)",
+                (os.path.relpath(path, ROOT), fh.read()),
+            )
+        count += 1
+    db.commit()
+    db.close()
+    return count
+
+
+def cmd_add(args):
+    project = None
+    tags = []
+    words = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--project" and i + 1 < len(args):
+            project = args[i + 1]
+            i += 2
+        elif args[i] == "--tags" and i + 1 < len(args):
+            tags = [t.strip() for t in args[i + 1].split(",") if t.strip()]
+            i += 2
+        else:
+            words.append(args[i])
+            i += 1
+    text = " ".join(words).strip()
+    if not text:
+        sys.exit(USAGE)
+
+    os.makedirs(JOURNAL, exist_ok=True)
+    t = now()
+    path = os.path.join(JOURNAL, t.strftime("%Y-%m-%d") + ".md")
+    new_file = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8") as fh:
+        if new_file:
+            fh.write(f"# {t.strftime('%Y-%m-%d')}\n\n")
+        header = f"## {t.strftime('%H:%M')}"
+        if project:
+            header += f" [{project}]"
+        if tags:
+            header += " " + " ".join(f"#{tag}" for tag in tags)
+        fh.write(f"{header}\n{text}\n\n")
+    reindex()
+    print(f"noted in {os.path.relpath(path, ROOT)}")
+
+
+def cmd_today(_):
+    path = os.path.join(JOURNAL, now().strftime("%Y-%m-%d") + ".md")
+    if not os.path.exists(path):
+        print("nothing written today yet.")
+        return
+    with open(path, encoding="utf-8") as fh:
+        sys.stdout.write(fh.read())
+
+
+def cmd_project(args):
+    if len(args) != 1:
+        sys.exit(USAGE)
+    name = args[0]
+    if "/" in name or name.startswith("."):
+        sys.exit("birdmem: project name should be a plain word.")
+    os.makedirs(PROJECTS, exist_ok=True)
+    path = os.path.join(PROJECTS, name + ".md")
+    if os.path.exists(path):
+        print(f"already exists: {os.path.relpath(path, ROOT)}")
+        return
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(PROJECT_TEMPLATE.format(name=name))
+    reindex()
+    print(f"created {os.path.relpath(path, ROOT)}")
+
+
+def cmd_search(args):
+    if not args:
+        sys.exit(USAGE)
+    if not os.path.exists(INDEX):
+        reindex()
+    query = " ".join(args)
+    db = sqlite3.connect(INDEX)
+    try:
+        rows = db.execute(
+            "SELECT path, snippet(notes, 1, '[', ']', ' … ', 12) FROM notes "
+            "WHERE notes MATCH ? ORDER BY rank LIMIT 20",
+            (query,),
+        ).fetchall()
+    except sqlite3.OperationalError as err:
+        sys.exit(f"bad query: {err}")
+    finally:
+        db.close()
+    if not rows:
+        print("nothing found. maybe try fewer words?")
+        return
+    for path, snip in rows:
+        print(f"{path}\n  {snip.replace(chr(10), ' ')}")
+
+
+def cmd_index(_):
+    print(f"indexed {reindex()} notes")
+
+
+COMMANDS = {
+    "add": cmd_add,
+    "today": cmd_today,
+    "project": cmd_project,
+    "search": cmd_search,
+    "index": cmd_index,
+}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit(USAGE)
+    os.makedirs(ROOT, exist_ok=True)
+    COMMANDS[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()
